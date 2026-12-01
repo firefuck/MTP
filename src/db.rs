@@ -197,6 +197,7 @@ fn migrate(c: &Connection) -> Result<()> {
         ("auto_cache", "INTEGER NOT NULL DEFAULT 1"),
         ("cache_key", "INTEGER NOT NULL DEFAULT 0"),
         ("sticky_wait_ms", "INTEGER NOT NULL DEFAULT 2000"),
+        ("extra_headers", "TEXT NOT NULL DEFAULT '{}'"), // fixed headers sent with every upstream request
     ] {
         if !has_column(c, "pools", col)? {
             c.execute_batch(&format!("ALTER TABLE pools ADD COLUMN {col} {def}"))?;
@@ -303,11 +304,12 @@ pub struct PoolRow {
     pub auto_cache: bool,
     pub cache_key: bool,
     pub sticky_wait_ms: i64,
+    pub extra_headers: String,
     pub created_at: i64,
 }
 
 pub const POOL_COLS: &str = "id, slug, name, base_url, api_format, auth_style, auth_name, enabled, routing_mode, queue_timeout_ms, \
-    failback, model_patterns, models_cache, models_cached_at, auto_cache, cache_key, sticky_wait_ms, created_at";
+    failback, model_patterns, models_cache, models_cached_at, auto_cache, cache_key, sticky_wait_ms, created_at, extra_headers";
 
 impl PoolRow {
     pub fn from_row(r: &Row) -> rusqlite::Result<PoolRow> {
@@ -330,6 +332,7 @@ impl PoolRow {
             cache_key: r.get::<_, i64>(15)? != 0,
             sticky_wait_ms: r.get(16)?,
             created_at: r.get(17)?,
+            extra_headers: r.get(18)?,
         })
     }
 }

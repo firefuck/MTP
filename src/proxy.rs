@@ -237,7 +237,7 @@ pub async fn refresh_models(app: &AppState, pool: &Arc<KeyPool>) -> Result<Vec<S
         let auth = adapters::upstream_auth(&cfg, &secret);
         let Some(target) = build_target(&cfg, path, query, &auth.query) else { break };
         let mut req = app.http.get(target).header("accept", "application/json").timeout(MODELS_FETCH_TIMEOUT);
-        for (k, v) in adapters::format_default_headers(&cfg).into_iter().chain(auth.headers) {
+        for (k, v) in adapters::format_default_headers(&cfg).into_iter().chain(adapters::extra_headers(&cfg)).chain(auth.headers) {
             req = req.header(k, v);
         }
         match req.send().await {
@@ -630,6 +630,11 @@ pub async fn handle(app: Arc<AppState>, req: Request<Body>) -> Response<Body> {
             )
             .header("accept-encoding", "identity");
         let mut hmap: Vec<(String, String)> = adapters::format_default_headers(&cfg);
+        for (k, v) in adapters::extra_headers(&cfg) {
+            // per-provider fixed headers: override format defaults, lose to client headers and the key
+            hmap.retain(|(hk, _)| *hk != k);
+            hmap.push((k, v));
+        }
         for h in FORWARD_HEADERS {
             if let Some(v) = headers.get(h).and_then(|v| v.to_str().ok()) {
                 hmap.retain(|(k, _)| k != h);

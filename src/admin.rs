@@ -198,7 +198,9 @@ fn pool_view(app: &AppState, p: &Arc<KeyPool>, agg: Option<&Agg>) -> Value {
         "auth_style": c.auth_style, "auth_name": c.auth_name, "supports_models": adapters::uses_models(&c),
         "enabled": c.enabled, "routing_mode": c.routing_mode, "queue_timeout_ms": c.queue_timeout_ms,
         "failback": c.failback, "model_patterns": c.model_patterns, "auto_cache": c.auto_cache,
-        "cache_key": c.cache_key, "sticky_wait_ms": c.sticky_wait_ms, "models": cached_models(&c),
+        "cache_key": c.cache_key, "sticky_wait_ms": c.sticky_wait_ms,
+        "extra_headers": serde_json::from_str::<Value>(&c.extra_headers).ok().filter(Value::is_object).unwrap_or(json!({})),
+        "models": cached_models(&c),
         "models_cached_at": c.models_cached_at, "is_default": default_pool_id(app) == c.id,
         "created_at": c.created_at, "live": p.live_snapshot(), "last24h": l.json(),
         "cache_hit_rate_24h": ratio(l.cached_tokens, l.input_tokens),
@@ -285,6 +287,7 @@ fn pool_input(app: &AppState, b: &Map<String, Value>, base: Option<&PoolRow>) ->
         failback: true,
         auto_cache: true,
         sticky_wait_ms: 2000,
+        extra_headers: "{}".into(),
         models_cache: "[]".into(),
         ..Default::default()
     });
@@ -399,6 +402,10 @@ fn pool_input(app: &AppState, b: &Map<String, Value>, base: Option<&PoolRow>) ->
             .collect::<Vec<_>>()
             .join("\n");
     }
+    // validated after auth is final, so the key's header can't be shadowed
+    let current: Value = serde_json::from_str(&out.extra_headers).unwrap_or(json!({}));
+    let src = if b.contains_key("extra_headers") { b["extra_headers"].clone() } else { current };
+    out.extra_headers = Value::Object(adapters::parse_extra_headers(&src, &out)?).to_string();
     Ok(out)
 }
 
@@ -610,10 +617,10 @@ async fn pools_create(State(app): State<App>, body: Bytes) -> Resp {
         .with(|c| {
             c.execute(
                 "INSERT INTO pools (slug, name, base_url, api_format, auth_style, auth_name, enabled, routing_mode, queue_timeout_ms, failback, model_patterns,
-                   auto_cache, cache_key, sticky_wait_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                   auto_cache, cache_key, sticky_wait_ms, extra_headers, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 params![data.slug, data.name, data.base_url, data.api_format, data.auth_style, data.auth_name, data.enabled as i64, data.routing_mode,
                         data.queue_timeout_ms, data.failback as i64, data.model_patterns, data.auto_cache as i64, data.cache_key as i64,
-                        data.sticky_wait_ms, now_ms()],
+                        data.sticky_wait_ms, data.extra_headers, now_ms()],
             )?;
             Ok(c.last_insert_rowid())
         })
@@ -641,10 +648,10 @@ async fn pool_patch(State(app): State<App>, Path(p): Path<String>, body: Bytes) 
     let _ = app.db.with(|c| {
         c.execute(
             "UPDATE pools SET slug=?, name=?, base_url=?, api_format=?, auth_style=?, auth_name=?, enabled=?, routing_mode=?, queue_timeout_ms=?,
-               failback=?, model_patterns=?, auto_cache=?, cache_key=?, sticky_wait_ms=? WHERE id=?",
+               failback=?, model_patterns=?, auto_cache=?, cache_key=?, sticky_wait_ms=?, extra_headers=? WHERE id=?",
             params![data.slug, data.name, data.base_url, data.api_format, data.auth_style, data.auth_name, data.enabled as i64, data.routing_mode,
                     data.queue_timeout_ms, data.failback as i64, data.model_patterns, data.auto_cache as i64, data.cache_key as i64,
-                    data.sticky_wait_ms, row.id],
+                    data.sticky_wait_ms, data.extra_headers, row.id],
         )?;
         if data.base_url != row.base_url || data.auth_style != row.auth_style {
             c.execute("UPDATE pools SET models_cache = '[]', models_cached_at = 0 WHERE id = ?", [row.id])?;

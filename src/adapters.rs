@@ -41,6 +41,97 @@ pub fn upstream_auth(cfg: &PoolRow, secret: &str) -> UpstreamAuth {
     UpstreamAuth { headers: vec![("authorization".into(), format!("Bearer {secret}"))], query: vec![] }
 }
 
+// ---- per-provider extra headers -------------------------------------------------
+
+pub const MAX_EXTRA_HEADERS: usize = 20;
+/// hop-by-hop / framing headers the gateway controls itself
+const RESERVED_HEADERS: [&str; 13] = [
+    "host", "content-length", "transfer-encoding", "connection", "upgrade", "te", "trailer", "keep-alive",
+    "proxy-authorization", "proxy-connection", "content-type", "accept-encoding", "expect",
+];
+
+/// Header name used for the upstream key of this pool (lowercase); `None` for query auth.
+pub fn auth_header_name(cfg: &PoolRow) -> Option<String> {
+    match cfg.auth_style.as_str() {
+        "x-api-key" => Some("x-api-key".into()),
+        "header" if !cfg.auth_name.is_empty() => Some(cfg.auth_name.to_lowercase()),
+        "query" => None,
+        _ => Some("authorization".into()),
+    }
+}
+
+fn valid_header_name(n: &str) -> bool {
+    !n.is_empty() && n.len() <= 64 && n.chars().all(|c| c.is_ascii_alphanumeric() || "!#$%&'*+.^_`|~-".contains(c))
+}
+
+/// Accepts `{"Name": "value"}` or "Name: value" lines → validated map (names keep their spelling).
+pub fn parse_extra_headers(input: &Value, cfg: &PoolRow) -> Result<Map<String, Value>, String> {
+    let mut entries: Vec<(String, String)> = vec![];
+    match input {
+        Value::Null => {}
+        Value::String(s) => {
+            for raw in s.split('\n') {
+                let line = raw.trim_end_matches('\r').trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                match line.find(':') {
+                    Some(i) if i > 0 => entries.push((line[..i].trim().to_string(), line[i + 1..].trim().to_string())),
+                    _ => return Err(format!("header tidak valid: \"{}\" (format \"Nama: nilai\")", line.chars().take(60).collect::<String>())),
+                }
+            }
+        }
+        Value::Object(o) => {
+            for (k, v) in o {
+                let v = match v {
+                    Value::Null => String::new(),
+                    Value::String(s) => s.trim().to_string(),
+                    other => other.to_string(),
+                };
+                entries.push((k.trim().to_string(), v));
+            }
+        }
+        _ => return Err("extra_headers harus objek {\"Nama\": \"nilai\"} atau teks \"Nama: nilai\" per baris".into()),
+    }
+    if entries.len() > MAX_EXTRA_HEADERS {
+        return Err(format!("maksimal {MAX_EXTRA_HEADERS} header tambahan"));
+    }
+    let auth = auth_header_name(cfg);
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Map::new();
+    for (name, value) in entries {
+        let lower = name.to_lowercase();
+        if !valid_header_name(&name) {
+            return Err(format!("nama header tidak valid: \"{}\"", name.chars().take(64).collect::<String>()));
+        }
+        if RESERVED_HEADERS.contains(&lower.as_str()) {
+            return Err(format!("header \"{name}\" diatur gateway, tidak bisa diubah"));
+        }
+        if auth.as_deref() == Some(lower.as_str()) {
+            return Err(format!("header \"{name}\" dipakai untuk key upstream — atur lewat key, bukan header tambahan"));
+        }
+        if value.contains(['\r', '\n', '\0']) {
+            return Err(format!("nilai header \"{name}\" tidak boleh berisi baris baru"));
+        }
+        if value.chars().count() > 2000 {
+            return Err(format!("nilai header \"{name}\" terlalu panjang (maks 2000)"));
+        }
+        if !seen.insert(lower) {
+            return Err(format!("header \"{name}\" ditulis lebih dari sekali"));
+        }
+        out.insert(name, Value::String(value));
+    }
+    Ok(out)
+}
+
+/// Stored extra headers as lowercase (name, value) pairs ready to send.
+pub fn extra_headers(cfg: &PoolRow) -> Vec<(String, String)> {
+    match serde_json::from_str::<Value>(&cfg.extra_headers) {
+        Ok(Value::Object(o)) => o.iter().map(|(k, v)| (k.to_lowercase(), v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()))).collect(),
+        _ => vec![],
+    }
+}
+
 /// Headers every request to this format needs (client may override).
 pub fn format_default_headers(cfg: &PoolRow) -> Vec<(String, String)> {
     if cfg.api_format == "anthropic" {
