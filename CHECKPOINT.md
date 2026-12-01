@@ -63,15 +63,16 @@ docker compose up -d --build                     # image distroless, non-root, v
 E2E_SERVER=$PWD/target/release/multipool node ../multipool/test/e2e.mjs
 ```
 
-Env penting: `PORT`, `ADMIN_USER`, `ADMIN_PASSWORD`, `DB_PATH`, `TRUST_PROXY`, `PUBLIC_URL`, `LOG_RETENTION_DAYS`, `ZRO_BASE_URL` (opsional). Detail: `README.md`, kontrak teknis: `SPEC.md`.
+Env penting: `PORT`, `ADMIN_USER`, `ADMIN_PASSWORD`, `DB_PATH`, `TRUST_PROXY`, `PUBLIC_URL`, `LOG_RETENTION_DAYS`, `STREAM_FIRST_BYTE_TIMEOUT_MS`, `UPSTREAM_CONNECT_TIMEOUT_MS`, `WARMUP_INTERVAL_MS`, `ZRO_BASE_URL` (opsional). Detail: `README.md`, kontrak teknis: `SPEC.md`.
 
 ## Status verifikasi
 
-- ✅ e2e 37/37 lulus terhadap binary Rust (sama dengan versi Node).
+- ✅ e2e 39/39 lulus terhadap binary Rust dan versi Node (termasuk failover key yang menggantung).
 - ✅ Database dari versi Node terbaca utuh (password, key, statistik, gateway key).
 - ✅ Dashboard dicek di browser: semua tab, drawer, popup OAuth, log live, tampilan HP.
 - ✅ Image runtime distroless: healthcheck *healthy*, non-root, data bertahan setelah restart.
-- ✅ Benchmark kasar (mock lokal, 50 klien, 4 core): ±3.600 req/s, p50 13 ms / p99 31 ms, memori ±9 MB diam / ±19 MB beban (versi Node: ±1.900 req/s, ±80 / 185 MB).
+- ✅ Benchmark kasar (mock lokal, 50 klien, 4 core): ±4.500 req/s, p50 9 ms / p99 27 ms (versi Node: ±2.800 req/s, 14 / 54 ms).
+- ✅ Tuning latensi (mock dengan handshake 150 ms & /models 1,5 dtk): request pertama/setelah idle ±5 ms (dulu ±155 ms), cache model basi ±2 ms (dulu ±1,5 dtk), key menggantung dialihkan dalam `STREAM_FIRST_BYTE_TIMEOUT_MS` (dulu menunggu klien timeout).
 
 ## Belum diuji / pekerjaan berikutnya
 

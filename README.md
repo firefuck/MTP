@@ -12,10 +12,10 @@ Sejak v3, multipool adalah **satu binary Rust** (axum + tokio + SQLite bawaan). 
 |---|---|---|
 | Deploy | Node 20 + `npm install` (better-sqlite3 native) | satu file ~10 MB |
 | Memori (diam / beban) | ±80 / 185 MB | ±9 / 19 MB |
-| Throughput (mock lokal, 50 klien) | ±1.900 req/s | ±3.600 req/s |
-| Latensi p50 / p99 (mock lokal) | 24 / 61 ms | 13 / 31 ms |
+| Throughput (mock lokal, 50 klien) | ±2.800 req/s | ±4.500 req/s |
+| Latensi p50 / p99 (mock lokal) | 14 / 54 ms | 9 / 27 ms |
 
-Angka dari pengukuran kasar di satu mesin 4 core dengan upstream tiruan — di produksi latensi didominasi provider. Perilaku, API, dan format database **identik** dengan v2.3 (versi Node tetap ada di [`firefuck/multipool`](https://github.com/firefuck/multipool)): test e2e yang sama (37 skenario) lulus, dan file database dari versi Node langsung bisa dipakai (password, key, statistik ikut).
+Angka dari pengukuran kasar di satu mesin 4 core dengan upstream tiruan — di produksi latensi didominasi provider. Perilaku, API, dan format database **identik** dengan v2.3 (versi Node tetap ada di [`firefuck/multipool`](https://github.com/firefuck/multipool)): test e2e yang sama (39 skenario) lulus, dan file database dari versi Node langsung bisa dipakai (password, key, statistik ikut).
 
 ## 🔁 Upgrade dari zro-pool
 
@@ -145,6 +145,18 @@ Untuk API yang **resmi** menerima token OAuth2 — mis. **Google Vertex AI / Gem
 - **Refresh token** — tempel manual.
 
 Gateway menyimpan refresh token, membuat access token sebelum kedaluwarsa, dan sekali lagi bila upstream membalas 401. Akun OAuth ikut rotasi, failover, affinity, dan statistik seperti API key biasa. Tidak ada preset yang meminjam client ID aplikasi lain untuk memakai kuota langganan konsumen.
+
+## ⚡ Performa & Latensi
+
+Gateway menambah overhead sesedikit mungkin di jalur request:
+
+- **Koneksi upstream selalu hangat**: koneksi keep-alive dipakai ulang (idle 60–90 dtk), TCP_NODELAY, dan tiap `WARMUP_INTERVAL_MS` gateway mengirim `HEAD` ringan ke origin tiap provider aktif, supaya request pertama setelah sepi tidak bayar handshake TCP+TLS lagi.
+- **Daftar model tidak pernah menahan request**: cache yang basi dipakai langsung lalu diperbarui di background (plus refresher tiap 60 dtk). Hanya pool yang belum pernah punya daftar model yang ditunggu sekali.
+- **Key macet cepat ditinggal**: request stream yang tidak dapat header respons dalam `STREAM_FIRST_BYTE_TIMEOUT_MS` → key di-cooldown dan request pindah ke key lain. Connect yang gagal dibatasi `UPSTREAM_CONNECT_TIMEOUT_MS`.
+- **Token OAuth diperbarui sebelum habis** (≤ 5 menit sebelum kedaluwarsa), di background.
+- **Tulis database di luar jalur request**: log request, counter pemakaian dan pin affinity dikumpulkan lalu ditulis per batch dalam satu transaksi. Endpoint admin selalu menunggu antrean tertulis dulu, jadi dashboard tetap akurat.
+- **Lookup gateway key & pin affinity dari memori** (cache gateway key 30 dtk, dibersihkan setiap ada perubahan di admin).
+- **Streaming tanpa buffer**: respons stream membawa `X-Accel-Buffering: no` (nginx) — untuk Caddy pakai `flush_interval -1` (lihat `deploy/Caddyfile`).
 
 ## 🧷 Provider Custom & Header Tambahan
 
@@ -286,6 +298,9 @@ docker compose up -d --build
 | `TRUST_PROXY` | (kosong) | Set `1` kalau di belakang reverse proxy |
 | `LOG_LEVEL` | `info` | Log level pino |
 | `LOG_RETENTION_DAYS` | `30` | Lama `request_log` disimpan (dipakai grafik pemakaian) |
+| `STREAM_FIRST_BYTE_TIMEOUT_MS` | `30000` | Request stream: kalau upstream belum mengirim header respons selama ini, key dianggap macet → cooldown & pindah ke key lain. `0` = mati |
+| `UPSTREAM_CONNECT_TIMEOUT_MS` | `5000` | Batas waktu membuka koneksi TCP/TLS ke upstream (gagal → failover) |
+| `WARMUP_INTERVAL_MS` | `20000` | Interval menjaga koneksi ke tiap provider tetap hangat. `0` = mati |
 | `PUBLIC_URL` | (otomatis) | URL publik dashboard untuk redirect URI OAuth, mis. `https://pool.example.com` |
 
 Lihat [`.env.example`](.env.example) untuk contoh + komentar lengkap.
@@ -304,7 +319,7 @@ Definisi **eligible**: enabled, status tidak `dead`, tidak sedang cooldown, dan 
 
 ## 🧪 Testing
 
-Suite e2e black-box (37 skenario, mock upstream tanpa key asli & tanpa internet) ada di repo versi Node, [`firefuck/multipool`](https://github.com/firefuck/multipool) folder `test/`. Jalankan terhadap binary dari repo ini:
+Suite e2e black-box (39 skenario, mock upstream tanpa key asli & tanpa internet) ada di repo versi Node, [`firefuck/multipool`](https://github.com/firefuck/multipool) folder `test/`. Jalankan terhadap binary dari repo ini:
 
 ```bash
 cargo build --release

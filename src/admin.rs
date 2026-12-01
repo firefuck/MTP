@@ -414,9 +414,16 @@ fn pool_input(app: &AppState, b: &Map<String, Value>, base: Option<&PoolRow>) ->
 async fn require_admin(State(app): State<App>, req: Request<Body>, next: Next) -> Resp {
     match auth::read_admin_user(&app.db, req.headers()) {
         Some(user) => {
+            // queued request logs / pins land first, so every admin read is exact
+            app.writer.flush().await;
+            let mutating = req.method() != axum::http::Method::GET;
             let mut req = req;
             req.extensions_mut().insert(AdminUser(user));
-            next.run(req).await
+            let res = next.run(req).await;
+            if mutating {
+                app.invalidate_caches(); // gateway keys may have changed
+            }
+            res
         }
         None => json_response(401, &json!({ "error": "belum login" })),
     }

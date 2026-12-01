@@ -12,6 +12,7 @@ mod oauth;
 mod pool;
 mod proxy;
 mod tui;
+mod writer;
 
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, State};
@@ -34,6 +35,11 @@ pub struct AppState {
     pub version: String,
     pub trust_proxy: bool,
     pub shutdown: tokio::sync::watch::Receiver<bool>,
+    pub writer: writer::Writer,
+    /// gateway key → row, so the hot path skips SQLite (cleared on every admin change)
+    pub gw_cache: Mutex<HashMap<String, (db::GatewayRow, std::time::Instant)>>,
+    /// stream requests: max wait for upstream response headers before failing over
+    pub first_byte_timeout: Duration,
     model_locks: Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -42,6 +48,31 @@ impl AppState {
     pub fn model_lock(&self, pool_id: i64) -> Arc<tokio::sync::Mutex<()>> {
         self.model_locks.lock().unwrap().entry(pool_id).or_default().clone()
     }
+
+    /// Gateway key lookup with a short in-memory cache (only hits are cached).
+    pub fn gateway_by_key(&self, key: &str) -> Option<db::GatewayRow> {
+        const TTL: Duration = Duration::from_secs(30);
+        if let Some((row, at)) = self.gw_cache.lock().unwrap().get(key) {
+            if at.elapsed() < TTL {
+                return Some(row.clone());
+            }
+        }
+        let row = self.db.gateway_by_key(key)?;
+        let mut c = self.gw_cache.lock().unwrap();
+        if c.len() >= 10_000 {
+            c.clear();
+        }
+        c.insert(key.to_string(), (row.clone(), std::time::Instant::now()));
+        Some(row)
+    }
+
+    pub fn invalidate_caches(&self) {
+        self.gw_cache.lock().unwrap().clear();
+    }
+}
+
+fn env_ms(k: &str, d: u64) -> u64 {
+    std::env::var(k).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(d)
 }
 
 fn env_or(k: &str, d: &str) -> String {
@@ -91,18 +122,29 @@ async fn serve() -> anyhow::Result<()> {
         db.set_setting("admin_pass_hash", &auth::hash_password(&env_or("ADMIN_PASSWORD", "admin")));
     }
 
+    let connect_timeout = env_ms("UPSTREAM_CONNECT_TIMEOUT_MS", 5000).max(100);
+    let first_byte_timeout = env_ms("STREAM_FIRST_BYTE_TIMEOUT_MS", 30_000);
+    let warmup_ms = env_ms("WARMUP_INTERVAL_MS", 20_000);
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(256)
         .tcp_keepalive(Duration::from_secs(30))
+        .tcp_nodelay(true)
+        .connect_timeout(Duration::from_millis(connect_timeout))
         .build()?;
+    let logbus = logbus::LogBus::default();
+    let writer = writer::Writer::start(db.clone(), logbus.clone());
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let app = Arc::new(AppState {
-        pools: pool::PoolManager::new(db.clone()),
+        pools: pool::PoolManager::new(db.clone(), writer.clone()),
         oauth: oauth::OAuth::new(db.clone(), http.clone()),
         db: db.clone(),
         http,
-        logbus: logbus::LogBus::default(),
+        logbus,
+        writer: writer.clone(),
+        gw_cache: Mutex::new(HashMap::new()),
+        first_byte_timeout: if first_byte_timeout == 0 { proxy::UPSTREAM_HARD_TIMEOUT } else { Duration::from_millis(first_byte_timeout) },
         limiter: auth::LoginLimiter::default(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         trust_proxy: std::env::var("TRUST_PROXY").map(|v| v == "1").unwrap_or(false),
@@ -141,18 +183,81 @@ async fn serve() -> anyhow::Result<()> {
         });
     }
 
+    // model lists: refresh stale caches in the background so routing never waits on /models
+    {
+        let app = app.clone();
+        tokio::spawn(async move {
+            let mut t = tokio::time::interval(Duration::from_secs(60));
+            loop {
+                t.tick().await;
+                for p in app.pools.all() {
+                    proxy::spawn_models_refresh_if_stale(&app, &p);
+                }
+            }
+        });
+    }
+    // OAuth: renew access tokens a few minutes before they expire, off the request path
+    {
+        let app = app.clone();
+        tokio::spawn(async move {
+            let mut t = tokio::time::interval(Duration::from_secs(30));
+            loop {
+                t.tick().await;
+                for p in app.pools.all() {
+                    if !p.cfg().enabled {
+                        continue;
+                    }
+                    for id in p.oauth_due(5 * 60 * 1000) {
+                        if let Err(e) = app.oauth.credential_for(&p, id, true).await {
+                            tracing::warn!("oauth refresh key {id}: {}", e.message);
+                        }
+                    }
+                }
+            }
+        });
+    }
+    // warm upstream connections: a cheap HEAD per provider origin keeps a TLS connection open
+    if warmup_ms > 0 {
+        let app = app.clone();
+        tokio::spawn(async move {
+            let mut t = tokio::time::interval(Duration::from_millis(warmup_ms.max(1000)));
+            loop {
+                t.tick().await;
+                let mut origins = std::collections::BTreeSet::new();
+                for p in app.pools.all() {
+                    let c = p.cfg();
+                    if c.enabled && p.any_usable() {
+                        if let Ok(u) = url::Url::parse(&c.base_url) {
+                            origins.insert(u.origin().ascii_serialization());
+                        }
+                    }
+                }
+                for o in origins {
+                    let http = app.http.clone();
+                    tokio::spawn(async move {
+                        let _ = http.head(format!("{o}/")).timeout(Duration::from_secs(5)).send().await;
+                    });
+                }
+            }
+        });
+    }
+
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
     tracing::info!("multipool listening on :{port} (dashboard: /admin, api: /v1 & /p/{{slug}}/v1)");
     axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
+        .tcp_nodelay(true)
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
             let _ = shutdown_tx.send(true); // ends live log streams
-            tokio::spawn(async {
+            let w = writer.clone();
+            tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(8)).await;
+                w.flush().await;
                 std::process::exit(0); // in-flight requests had their chance
             });
         })
         .await?;
+    app.writer.flush().await;
     db.close();
     Ok(())
 }

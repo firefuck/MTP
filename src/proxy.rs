@@ -10,12 +10,13 @@ use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
 use futures_util::StreamExt;
 use rusqlite::params;
+use crate::writer::LogRec;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::time::Duration;
 
-const UPSTREAM_HARD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+pub const UPSTREAM_HARD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const FORWARD_HEADERS: [&str; 6] = ["x-request-id", "anthropic-version", "anthropic-beta", "http-referer", "x-title", "openai-beta"];
 const MODELS_TTL_MS: i64 = 10 * 60 * 1000;
 const MODELS_FETCH_TIMEOUT: Duration = Duration::from_secs(8);
@@ -120,39 +121,34 @@ pub fn record_log(app: &AppState, ctx: &LogCtx, key_id: Option<i64>, status: u16
     let err = chars(error.unwrap_or(""), 300);
     let u = usage.unwrap_or_default();
     let duration = ts - ctx.started;
-    let id = app
-        .db
-        .with(|c| {
-            let tx = c.unchecked_transaction()?; // one commit for the log row + counters
-            tx.prepare_cached(
-                "INSERT INTO request_log (ts, pool_id, gw_key_id, upstream_key_id, model, status, upstream_status, input_tokens, output_tokens, cached_tokens, cache_write_tokens, duration_ms, error)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            )?
-            .execute(params![ts, ctx.pool_id, ctx.gw_key_id, key_id, ctx.model, status, upstream_status, u.input, u.output, u.cached, u.cache_write, duration, err])?;
-            let id = tx.last_insert_rowid();
-            if let Some(k) = key_id {
-                tx.prepare_cached(
-                    "UPDATE upstream_keys SET total_requests = total_requests + 1, total_input_tokens = total_input_tokens + ?,
-                       total_output_tokens = total_output_tokens + ?, total_cached_tokens = total_cached_tokens + ?, last_used_at = ? WHERE id = ?",
-                )?
-                .execute(params![u.input, u.output, u.cached, ts, k])?;
-            }
-            tx.prepare_cached("UPDATE gateway_keys SET total_requests = total_requests + 1 WHERE id = ?")?.execute([ctx.gw_key_id])?;
-            tx.commit()?;
-            Ok(id)
-        })
-        .unwrap_or(0);
     let pool = app.pools.get(ctx.pool_id);
     let key = key_id.and_then(|k| pool.as_ref().and_then(|p| p.key(k)));
-    app.logbus.publish(json!({
-        "id": id, "ts": ts, "pool_id": ctx.pool_id, "pool_slug": pool.as_ref().map(|p| p.cfg().slug),
+    // the db-writer thread inserts it (batched), fills in "id" and publishes it to live viewers
+    let event = json!({
+        "id": 0, "ts": ts, "pool_id": ctx.pool_id, "pool_slug": pool.as_ref().map(|p| p.cfg().slug),
         "gw_key_id": ctx.gw_key_id, "key_id": key_id,
         "key": key.map(|k| if k.row.label.is_empty() { mask_secret(&k.row.key) } else { k.row.label }),
         "method": ctx.method, "path": ctx.path, "stream": ctx.stream, "model": ctx.model,
         "status": status, "upstream_status": upstream_status,
         "input_tokens": u.input, "output_tokens": u.output, "cached_tokens": u.cached, "cache_write_tokens": u.cache_write,
         "duration_ms": duration, "error": err,
-    }));
+    });
+    app.writer.log(LogRec {
+        ts,
+        pool_id: ctx.pool_id,
+        gw_key_id: ctx.gw_key_id,
+        key_id,
+        model: ctx.model.clone(),
+        status,
+        upstream_status,
+        input: u.input,
+        output: u.output,
+        cached: u.cached,
+        cache_write: u.cache_write,
+        duration_ms: duration,
+        error: err,
+        event,
+    });
 }
 
 /// Build the upstream URL: pool base path + relative path + merged query. `None` if it escapes the base.
@@ -274,12 +270,33 @@ pub async fn refresh_models(app: &AppState, pool: &Arc<KeyPool>) -> Result<Vec<S
     Ok(ids)
 }
 
-async fn models_fresh(app: &AppState, pool: &Arc<KeyPool>) -> Vec<String> {
-    let cfg = pool.cfg();
-    if now_ms() - cfg.models_cached_at < MODELS_TTL_MS {
-        return cached_models(&cfg);
+fn models_stale(pool: &KeyPool) -> bool {
+    let c = pool.cfg();
+    c.enabled && adapters::uses_models(&c) && now_ms() - c.models_cached_at >= MODELS_TTL_MS && pool.any_usable()
+}
+
+/// Stale (but present) list: refresh in the background, callers keep using the old one.
+pub fn spawn_models_refresh_if_stale(app: &Arc<AppState>, pool: &Arc<KeyPool>) {
+    if !models_stale(pool) || app.model_lock(pool.id).try_lock().is_err() {
+        return; // fresh, or a refresh is already running
     }
-    refresh_models(app, pool).await.unwrap_or_else(|_| cached_models(&pool.cfg()))
+    let (app, pool) = (app.clone(), pool.clone());
+    tokio::spawn(async move {
+        if let Err(e) = refresh_models(&app, &pool).await {
+            tracing::debug!("models refresh pool {}: {e}", pool.id);
+        }
+    });
+}
+
+/// Model list for routing: never-fetched lists are awaited once, stale ones are served
+/// immediately and refreshed in the background.
+async fn models_fresh(app: &Arc<AppState>, pool: &Arc<KeyPool>) -> Vec<String> {
+    let cfg = pool.cfg();
+    if cfg.models_cached_at == 0 && pool.any_usable() {
+        return refresh_models(app, pool).await.unwrap_or_else(|_| cached_models(&pool.cfg()));
+    }
+    spawn_models_refresh_if_stale(app, pool);
+    cached_models(&cfg)
 }
 
 fn default_pool(app: &AppState) -> Option<Arc<KeyPool>> {
@@ -294,7 +311,7 @@ pub enum Resolved {
 
 /// Pick a pool for a master-key request by model name: "slug/model" prefix → pool
 /// model_patterns → pool model lists → default pool. Ambiguous matches are reported.
-pub async fn resolve_pool_for_model(app: &AppState, model: &str) -> Resolved {
+pub async fn resolve_pool_for_model(app: &Arc<AppState>, model: &str) -> Resolved {
     let model_pools: Vec<Arc<KeyPool>> = app.pools.all().into_iter().filter(|p| {
         let c = p.cfg();
         c.enabled && adapters::uses_models(&c)
@@ -315,16 +332,9 @@ pub async fn resolve_pool_for_model(app: &AppState, model: &str) -> Resolved {
     if by_pattern.len() > 1 {
         return ambiguous(&by_pattern);
     }
-    // every list must be fresh to know whether the model is unique
-    let stale: Vec<Arc<KeyPool>> = model_pools
-        .iter()
-        .filter(|p| now_ms() - p.cfg().models_cached_at >= MODELS_TTL_MS && p.any_usable())
-        .cloned()
-        .collect();
-    if !stale.is_empty() {
-        futures_util::future::join_all(stale.iter().map(|p| refresh_models(app, p))).await;
-    }
-    let by_list: Vec<Arc<KeyPool>> = model_pools.iter().filter(|p| cached_models(&p.cfg()).iter().any(|m| m == model)).cloned().collect();
+    // every list is needed to know whether the model is unique (stale ones refresh in background)
+    let lists = futures_util::future::join_all(model_pools.iter().map(|p| models_fresh(app, p))).await;
+    let by_list: Vec<Arc<KeyPool>> = model_pools.iter().zip(lists).filter(|(_, l)| l.iter().any(|m| m == model)).map(|(p, _)| p.clone()).collect();
     match by_list.len() {
         1 => Resolved::Pool(by_list.into_iter().next()),
         0 => Resolved::Pool(default_pool(app)),
@@ -332,7 +342,7 @@ pub async fn resolve_pool_for_model(app: &AppState, model: &str) -> Resolved {
     }
 }
 
-async fn aggregated_models(app: &AppState) -> Response<Body> {
+async fn aggregated_models(app: &Arc<AppState>) -> Response<Body> {
     let enabled: Vec<Arc<KeyPool>> = app.pools.all().into_iter().filter(|p| {
         let c = p.cfg();
         c.enabled && adapters::uses_models(&c)
@@ -445,7 +455,7 @@ pub async fn handle(app: Arc<AppState>, req: Request<Body>) -> Response<Body> {
     if !is_gateway_key(&token) {
         return error_json(401, "API key gateway tidak valid (format mtp_...)", "invalid_request_error");
     }
-    let Some(gw) = app.db.gateway_by_key(&token).filter(|g| g.enabled) else {
+    let Some(gw) = app.gateway_by_key(&token).filter(|g| g.enabled) else {
         return error_json(401, "API key gateway tidak dikenal atau nonaktif", "invalid_request_error");
     };
 
@@ -652,7 +662,23 @@ pub async fn handle(app: Arc<AppState>, req: Request<Body>) -> Response<Body> {
             rb = rb.body(raw_body.clone());
         }
 
-        let res = match rb.send().await {
+        // streams: an upstream that accepts the request but never answers fails over fast
+        let sent = if ctx.stream {
+            match tokio::time::timeout(app.first_byte_timeout, rb.send()).await {
+                Ok(r) => r,
+                Err(_) => {
+                    let msg = format!("upstream tidak merespons dalam {}s", app.first_byte_timeout.as_secs_f64());
+                    pool.mark_failure(key_id, FailKind::Server, &msg, None);
+                    last_error = Some(msg);
+                    last_upstream_status = 0;
+                    lease.release();
+                    continue;
+                }
+            }
+        } else {
+            rb.send().await
+        };
+        let res = match sent {
             Ok(r) => r,
             Err(e) => {
                 let msg = format!("network: {}", e.source_chain());
@@ -731,7 +757,7 @@ pub async fn handle(app: Arc<AppState>, req: Request<Body>) -> Response<Body> {
                 None
             };
             let ct = if translator.is_some() { "text/event-stream; charset=utf-8".to_string() } else { upstream_type.clone() };
-            out = copy_hdrs(out.header("content-type", ct).header("x-multipool", cfg.slug.clone()).header("cache-control", "no-cache"));
+            out = copy_hdrs(out.header("content-type", ct).header("x-multipool", cfg.slug.clone()).header("cache-control", "no-cache").header("x-accel-buffering", "no"));
             let mut end = StreamEnd { app: app.clone(), ctx, pool: pool.clone(), lease: Some(lease), status, usage: None, error: None, done: false };
             let upstream = res.take().unwrap().bytes_stream();
             let body = async_stream::stream! {

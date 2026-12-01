@@ -20,7 +20,7 @@ hex = "0.4"
 hmac = "0.12"
 rand = "0.8"
 regex = "1"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "gzip"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "gzip", "http2"] }
 rusqlite = { version = "0.31", features = ["bundled"] }
 rust-embed = "8"
 scrypt = { version = "0.11", default-features = false }

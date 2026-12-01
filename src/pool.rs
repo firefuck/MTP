@@ -4,6 +4,8 @@
 
 use crate::adapters::Usage;
 use crate::db::{now_ms, Db, KeyRow, PoolRow};
+use crate::writer::Writer;
+use std::collections::HashMap;
 use rusqlite::{params, OptionalExtension};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -66,6 +68,9 @@ pub struct KeyPool {
     notify: Notify,
     waiting: AtomicI64,
     db: Arc<Db>,
+    writer: Writer,
+    /// affinity pins (session hash → key id, last use); DB is the durable copy
+    pins: Mutex<HashMap<String, (i64, i64)>>,
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
@@ -92,7 +97,7 @@ impl LiveSnapshot {
 }
 
 impl KeyPool {
-    fn new(cfg: PoolRow, db: Arc<Db>) -> Arc<KeyPool> {
+    fn new(cfg: PoolRow, db: Arc<Db>, writer: Writer) -> Arc<KeyPool> {
         let p = Arc::new(KeyPool {
             id: cfg.id,
             cfg: RwLock::new(cfg),
@@ -100,6 +105,8 @@ impl KeyPool {
             notify: Notify::new(),
             waiting: AtomicI64::new(0),
             db,
+            writer,
+            pins: Mutex::new(HashMap::new()),
         });
         p.reload_keys();
         p
@@ -164,14 +171,36 @@ impl KeyPool {
     }
 
     fn session_pin(&self, hash: &str) -> Option<i64> {
-        self.db
+        if let Some((k, _)) = self.pins.lock().unwrap().get(hash) {
+            return Some(*k);
+        }
+        let k = self
+            .db
             .with(|c| {
                 c.prepare_cached("SELECT key_id FROM sessions WHERE hash = ?")?
                     .query_row([hash], |r| r.get::<_, i64>(0))
                     .optional()
             })
             .ok()
-            .flatten()
+            .flatten()?;
+        self.pins.lock().unwrap().insert(hash.to_string(), (k, now_ms()));
+        Some(k)
+    }
+
+    /// OAuth keys whose access token expires within `within_ms` (or has none yet).
+    pub fn oauth_due(&self, within_ms: i64) -> Vec<i64> {
+        let now = now_ms();
+        self.lock()
+            .keys
+            .values()
+            .filter(|k| k.usable() && k.row.oauth_client_id.is_some() && !k.row.oauth_refresh_token.is_empty())
+            .filter(|k| k.row.oauth_expires_at > 0 && k.row.oauth_expires_at - within_ms <= now)
+            .map(|k| k.row.id)
+            .collect()
+    }
+
+    fn prune_pins(&self, cutoff: i64) {
+        self.pins.lock().unwrap().retain(|_, (_, at)| *at >= cutoff);
     }
 
     fn least_busy(g: &Inner, ids: impl Iterator<Item = i64>) -> Vec<i64> {
@@ -381,13 +410,12 @@ impl Lease {
     pub fn commit_session(&self) {
         if let (true, Some(h)) = (self.affinity, &self.session_hash) {
             let now = now_ms();
-            let _ = self.pool.db.with(|c| {
-                c.execute(
-                    "INSERT INTO sessions (hash, key_id, last_used_at, created_at) VALUES (?, ?, ?, ?)
-                     ON CONFLICT(hash) DO UPDATE SET key_id = excluded.key_id, last_used_at = excluded.last_used_at",
-                    params![h, self.key.row.id, now, now],
-                )
-            });
+            let id = self.key.row.id;
+            let prev = self.pool.pins.lock().unwrap().insert(h.clone(), (id, now));
+            // same pin touched within a minute: skip the write, the hourly prune has slack
+            if prev.map(|(k, at)| k != id || now - at > 60_000).unwrap_or(true) {
+                self.pool.writer.pin(h.clone(), id, now);
+            }
         }
     }
     pub fn release(&mut self) {
@@ -407,12 +435,13 @@ impl Drop for Lease {
 /// All provider pools, keyed by id. Source of truth is the `pools` table.
 pub struct PoolManager {
     db: Arc<Db>,
+    writer: Writer,
     pools: RwLock<BTreeMap<i64, Arc<KeyPool>>>,
 }
 
 impl PoolManager {
-    pub fn new(db: Arc<Db>) -> PoolManager {
-        let m = PoolManager { db, pools: RwLock::new(BTreeMap::new()) };
+    pub fn new(db: Arc<Db>, writer: Writer) -> PoolManager {
+        let m = PoolManager { db, writer, pools: RwLock::new(BTreeMap::new()) };
         m.reload();
         m
     }
@@ -427,7 +456,7 @@ impl PoolManager {
                 *p.cfg.write().unwrap() = row;
                 p.notify.notify_waiters();
             } else {
-                map.insert(row.id, KeyPool::new(row, self.db.clone()));
+                map.insert(row.id, KeyPool::new(row, self.db.clone(), self.writer.clone()));
             }
         }
         let gone: Vec<i64> = map.keys().filter(|id| !seen.contains(id)).copied().collect();
@@ -458,6 +487,9 @@ impl PoolManager {
 
     pub fn prune_sessions(&self) {
         let cutoff = now_ms() - 24 * 60 * 60 * 1000;
+        for p in self.all() {
+            p.prune_pins(cutoff);
+        }
         let _ = self.db.with(|c| c.execute("DELETE FROM sessions WHERE last_used_at < ?", [cutoff]));
     }
 }
