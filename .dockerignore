@@ -1,0 +1,13 @@
+# Jangan ikut ke build context / image.
+target
+data
+.env
+*.db*
+.git
+deploy
+README.md
+SPEC.md
+.gitignore
+docker-compose.yml
+Dockerfile
+.dockerignore
